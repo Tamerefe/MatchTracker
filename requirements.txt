@@ -1,0 +1,33 @@
+# Football AI Analyzer - pinned dependencies
+# Verified on Windows 11, Python 3.14.7, NVIDIA RTX 3050 Ti (CUDA 12.8 build).
+#
+# GPU install (one shot):
+#     pip install -r requirements.txt
+# The line below points pip at the PyTorch CUDA 12.8 index so the +cu128
+# wheels below resolve. A CUDA 12.8 build runs on newer drivers (13.x) via
+# backward compatibility.
+#
+# CPU-only machines: delete the --extra-index-url line and the two "+cu128"
+# version suffixes (use plain `torch==2.11.0` / `torchvision==0.26.0`), or
+# install CPU torch separately and then `pip install -r requirements.txt`.
+
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+# Deep learning / detection
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+ultralytics==8.4.182
+
+# Tracking (ByteTrack linear assignment solver)
+lap==0.5.13
+
+# Video, data, numerics
+opencv-python==5.0.0.93
+numpy==2.5.2
+pandas==3.0.6
+
+# Dashboard
+streamlit==1.66.0
+
+# Tests
+pytest==9.1.1

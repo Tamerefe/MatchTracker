@@ -1,0 +1,32 @@
+# Tuned ByteTrack config for football broadcast footage.
+#
+# Goal: fewer spurious / fragmented track IDs than the stock bytetrack.yaml.
+# These are heuristics, not guarantees -- broadcast camera cuts and heavy
+# occlusion still cause ID switches (that needs re-identification, a later
+# stage). Tune per clip if needed.
+#
+# vs. Ultralytics defaults (shown in brackets):
+tracker_type: bytetrack
+
+# Only associate detections above this score to existing tracks. [0.25]
+# Higher -> ignore weak/crowd boxes during matching.
+track_high_thresh: 0.5
+
+# Second-stage association floor for low-score boxes. [0.1]
+track_low_thresh: 0.1
+
+# A NEW track is only created from a detection this confident. [0.25]
+# This is the biggest lever against ID explosion: weak one-off detections
+# (distant spectators, motion blur) no longer each spawn a brand-new ID.
+new_track_thresh: 0.6
+
+# How many frames a lost track is kept alive for re-matching. [30]
+# Larger -> survive longer occlusions / brief dropouts without a new ID.
+# 90 frames ~= 3.6 s at 25 fps.
+track_buffer: 90
+
+# IoU/appearance match threshold for association. [0.8]
+match_thresh: 0.85
+
+# Fuse detection score into association cost. [true]
+fuse_score: true

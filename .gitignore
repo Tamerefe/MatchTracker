@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environment
+.venv/
+venv/
+
+# Model weights (downloaded on first run; may carry license terms)
+*.pt
+*.onnx
+*.engine
+
+# Input videos (bring your own; do not commit copyrighted footage)
+videos/*
+!videos/.gitkeep
+
+# Generated outputs
+outputs/*
+!outputs/.gitkeep
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
