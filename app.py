@@ -27,15 +27,45 @@ if str(SRC_DIR) not in sys.path:
 
 import metrics  # noqa: E402  (import after sys.path tweak)
 
-OUTPUTS_DIR = PROJECT_ROOT / "outputs"
-ANNOTATED_VIDEO = OUTPUTS_DIR / "annotated.mp4"
+OUTPUTS_ROOT = PROJECT_ROOT / "outputs"
+
+
+def _discover_runs(root: Path) -> list[Path]:
+    """Include standalone eFootball panel scans and tracking runs."""
+    names = ("detections.csv", "efootball_stats.csv")
+    runs = sorted({path.parent for name in names for path in root.rglob(name)})
+    return runs or [root]
+
+
+st.set_page_config(page_title="Football AI Analyzer", layout="wide")
+
+# --- Run selection ----------------------------------------------------------
+_runs = _discover_runs(OUTPUTS_ROOT)
+_labels = [
+    "outputs/ (default)" if r == OUTPUTS_ROOT
+    else r.relative_to(PROJECT_ROOT).as_posix()
+    for r in _runs
+]
+_choice = st.sidebar.selectbox(
+    "Analysis run", _labels, index=_labels.index(st.query_params.get("run"))
+    if st.query_params.get("run") in _labels else 0,
+    help="Folders under outputs/ that contain detections.csv or efootball_stats.csv. Runs saved with "
+         "--outputs-dir appear here.",
+)
+OUTPUTS_DIR = _runs[_labels.index(_choice)]
+
+ANNOTATED_VIDEO = OUTPUTS_DIR / "annotated_web.mp4"
+if not ANNOTATED_VIDEO.exists():
+    ANNOTATED_VIDEO = OUTPUTS_DIR / "annotated.mp4"
 TEAMS_VIDEO = OUTPUTS_DIR / "annotated_teams.mp4"
 DETECTIONS_CSV = OUTPUTS_DIR / "detections.csv"
 STATS_CSV = OUTPUTS_DIR / "player_statistics.csv"
 TEAMS_CSV = OUTPUTS_DIR / "track_teams.csv"
 JERSEY_CSV = OUTPUTS_DIR / "jersey_numbers.csv"
-
-st.set_page_config(page_title="Football AI Analyzer", layout="wide")
+ANALYTICS_CSV = OUTPUTS_DIR / "team_analytics.csv"
+POSSESSION_CSV = OUTPUTS_DIR / "possession_no_radar.csv"
+if not POSSESSION_CSV.exists():
+    POSSESSION_CSV = OUTPUTS_DIR / "possession.csv"
 
 st.title("Football AI Analyzer")
 st.caption(
@@ -61,6 +91,73 @@ def _load_csv(path: Path) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+shared = _load_csv(OUTPUTS_DIR / "analysis_summary.csv")
+if not shared.empty:
+    st.subheader("Ortak futbol analizi · Kamera")
+    row = shared.iloc[0]
+    timeline = _load_csv(OUTPUTS_DIR / "timeline.csv")
+    total = len(timeline)
+    cols = st.columns(4)
+    cols[0].metric("Top görülen kare", f"{row.ball_frames} / {total}")
+    cols[1].metric("Takım atanabilen kare", int(row.assigned))
+    cols[2].metric("Pas adayı", int(row.pass_candidates))
+    cols[3].metric("Top değişimi adayı", int(row.turnover_candidates))
+    st.caption("Oyuncu ayağına yakınlık ve takip numarası kullanılır. "
+               "Kesin pas veya topa sahip olma istatistiği değildir.")
+    if row.assigned:
+        st.write("Atanan karelerin dağılımı · " + " · ".join(
+            f"{team} %{100 * row[team] / row.assigned:.1f}"
+            for team in shared.columns if team.startswith("Team ")))
+    events = _load_csv(OUTPUTS_DIR / "events.csv")
+    if not events.empty:
+        with st.expander("Olay adaylarını incele"):
+            st.dataframe(events, hide_index=True)
+            st.download_button("Olayları indir", events.to_csv(index=False), "events.csv")
+    pitch = _load_csv(OUTPUTS_DIR / "pitch" / "analysis_summary.csv")
+    if not pitch.empty:
+        st.caption(f"Radar · 105 × 68 m varsayımıyla {pitch.iloc[0].ball_frames} top konumu. "
+                   "Radar işaretlerinin kalıcı oyuncu kimliği yok.")
+    with st.expander("Kayıtları karşılaştır"):
+        records = []
+        for label, folder in zip(_labels, _runs):
+            report = _load_csv(folder / "analysis_summary.csv")
+            if report.empty:
+                continue
+            frames = len(_load_csv(folder / "timeline.csv"))
+            if frames:
+                metrics_row = report.iloc[0]
+                records.append({"Kayıt": label, "Kare": frames,
+                                "Top adayı (%)": round(100 * metrics_row.ball_frames / frames, 2),
+                                "Takım atanan (%)": round(100 * metrics_row.assigned / frames, 2),
+                                "Pas adayı": int(metrics_row.pass_candidates),
+                                "El değiştirme adayı": int(metrics_row.turnover_candidates)})
+        st.caption("Yüzdeler tüm video kareleri içindeki payı gösterir. Doğruluk ölçümü değildir.")
+        st.dataframe(pd.DataFrame(records), hide_index=True)
+    st.divider()
+
+game_stats = _load_csv(OUTPUTS_DIR / "efootball_stats.csv")
+if not game_stats.empty:
+    st.subheader("eFootball · Devre arası")
+    st.caption("Bu veriler videodaki oyun tablosundan okundu. Saha takibi ayrı bir tahmindir.")
+    st.dataframe(game_stats, hide_index=True, height=530)
+    history = _load_csv(OUTPUTS_DIR / "score_history.csv")
+    if not history.empty:
+        st.caption("Skorun ilk doğrulandığı video saniyesi gol anından farklı olabilir.")
+        st.dataframe(history.rename(columns={"video_seconds": "Video (sn)", "frame": "Kare",
+                                             "home": "Ev sahibi", "away": "Deplasman"}), hide_index=True)
+    radar = _load_csv(OUTPUTS_DIR / "radar.csv")
+    if "contact" in radar:
+        with st.expander("Deneysel radar ölçümü"):
+            counts = radar["contact"].value_counts()
+            st.write(f"Kırmızı {counts.get('red', 0)} · Beyaz {counts.get('white', 0)} · "
+                     f"Belirsiz {counts.get('unknown', 0)} örnek")
+            st.caption("Her üç kareden birinde sarı halkanın çevresindeki renkler sayılır. "
+                       "Bu sayılar topa sahip olma süresini ölçmez.")
+    if not DETECTIONS_CSV.exists() or not (OUTPUTS_DIR / "player_statistics.csv").exists():
+        st.stop()
+    st.subheader("Saha takibi")
+
+
 # --- Honesty / scope banner -------------------------------------------------
 st.warning(
     "These are automatic model outputs and have **not** been independently "
@@ -77,7 +174,7 @@ has_video = ANNOTATED_VIDEO.exists()
 has_detections = DETECTIONS_CSV.exists() and DETECTIONS_CSV.stat().st_size > 0
 
 if has_detections:
-    st.success("Status: analysis outputs found.")
+    st.success(f"Status: analysis outputs found — showing run `{_choice}`.")
 else:
     st.info(
         "Status: no analysis outputs yet. Generate them first:\n\n"
@@ -195,12 +292,81 @@ else:
 
 st.divider()
 
+# --- Team analytics panel ---------------------------------------------------
+st.subheader("Team analytics")
+analytics_df = _load_csv(ANALYTICS_CSV)
+if analytics_df.empty:
+    st.info(
+        "No analytics yet. Generate with:\n\n"
+        "```\npython src/analytics.py\n```"
+    )
+else:
+    st.caption(
+        "Players detected per team over time (image-space; camera motion is not "
+        "corrected, so read as on-screen counts)."
+    )
+    try:
+        pivot = analytics_df.pivot_table(
+            index="frame", columns="team", values="n_players", fill_value=0
+        )
+        st.line_chart(pivot)
+    except Exception as exc:  # pragma: no cover - UI guard
+        st.warning(f"Could not chart analytics: {exc}")
+
+st.divider()
+
+# --- Possession panel -------------------------------------------------------
+if shared.empty:
+    st.subheader("Legacy possession (experimental, proximity-based)")
+    if POSSESSION_CSV.name == "possession_no_radar.csv":
+        st.caption("Mini haritanın kapladığı bölgedeki top adayları bu tahminden çıkarıldı. "
+                   "İşaretli videoda ve ball.csv içinde ham tespitler görünür.")
+    possession_df = _load_csv(POSSESSION_CSV)
+    if possession_df.empty:
+        st.info(
+            "No possession data. Run analysis with ball detection:\n\n"
+            "```\npython src/run_pipeline.py --input videos/your_clip.mp4 --detect-ball --ball-conf 0.12\n```"
+        )
+    else:
+        counts = possession_df["team"].value_counts()
+        total = int(counts.sum())
+        st.caption(
+            f"Based on **{total}** frames where the ball was detected (nearest-player "
+            "heuristic). On wide footage the ball is detected in only a fraction of "
+            "frames, so treat this as indicative, not true possession."
+        )
+        pcols = st.columns(max(len(counts), 1))
+        for col, (team, c) in zip(pcols, counts.items()):
+            col.metric(team, f"{100*c/total:.0f}%", f"{int(c)} frames")
+
+    st.divider()
+
+# --- Heatmaps panel ---------------------------------------------------------
+st.subheader("Position heatmaps")
+heatmap_imgs = sorted(OUTPUTS_DIR.glob("heatmap_*.png"))
+if not heatmap_imgs:
+    st.info(
+        "No heatmaps yet. Generate with:\n\n"
+        "```\npython src/make_heatmaps.py --video videos/your_clip.mp4\n```"
+    )
+else:
+    st.caption(
+        "On-screen foot-position density per team. Image-space: camera pans are "
+        "not corrected, so this shows where each team appeared on screen."
+    )
+    hcols = st.columns(min(len(heatmap_imgs), 3))
+    for col, img in zip(hcols, heatmap_imgs):
+        col.image(str(img), caption=img.stem.replace("heatmap_", "").replace("_", " "), use_container_width=True)
+
+st.divider()
+
 # --- Jersey numbers panel ---------------------------------------------------
 st.subheader("Jersey numbers (experimental)")
 if not JERSEY_CSV.exists():
     st.info(
         "Not run yet. Try:\n\n"
-        "```\npython src/recognize_jerseys.py --video videos/your_clip.mp4\n```"
+        "```\npython src/recognize_jerseys.py --video videos/your_clip.mp4 --ocr\n```\n"
+        "(`--ocr` needs `pip install easyocr`; without it you get the legibility report only.)"
     )
 elif jersey_df.empty:
     st.warning(

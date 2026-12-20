@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 import teams as teams_mod
+from detections_io import clean_detections
 
 DEFAULT_DETECTIONS_CSV = os.path.join("outputs", "detections.csv")
 DEFAULT_TEAMS_CSV = os.path.join("outputs", "track_teams.csv")
@@ -33,35 +34,63 @@ DEFAULT_TEAMS_VIDEO = os.path.join("outputs", "annotated_teams.mp4")
 LABEL_TEXT = (255, 255, 255)
 
 
-def sample_track_colors(video_path, detections, max_samples_per_track=40):
-    """Read the video once and collect torso colours per track_id.
+def detections_by_frame(detections):
+    """Group detections as frame_index -> list of (track_id, x1, y1, x2, y2).
 
-    Returns track_id -> list of (b,g,r) samples. Only frames that have
-    detections are decoded-and-used; we seek by frame index.
+    Malformed rows (e.g. NUL/blank cells from a CSV corrupted mid-write) are
+    dropped by ``detections_io.clean_detections``; a missing column yields an
+    empty mapping rather than an exception.
     """
     by_frame = defaultdict(list)
-    for row in detections.itertuples(index=False):
-        if pd.isna(row.track_id):
-            continue
+    try:
+        df = clean_detections(detections)
+    except ValueError:
+        return by_frame
+    for row in df.itertuples(index=False):
         by_frame[int(row.frame)].append(
             (int(row.track_id), int(row.x1), int(row.y1), int(row.x2), int(row.y2))
         )
+    return by_frame
+
+
+def sample_track_colors(video_path, detections, max_samples_per_track=40):
+    """Read the video once, in order, and collect torso colours per track_id.
+
+    Returns track_id -> list of (b,g,r) samples. The video is read sequentially:
+    frames that are not needed are only grab()-ed (advance without converting),
+    and only frames with a track still short of samples are fully retrieved.
+    Seeking to each frame instead (CAP_PROP_POS_FRAMES) forces an H.264 decode
+    from the previous keyframe on every jump, which was ~10x slower on a full
+    match.
+    """
+    by_frame = detections_by_frame(detections)
+    samples = defaultdict(list)
+    if not by_frame:
+        return samples
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
 
-    samples = defaultdict(list)
+    last_frame = max(by_frame)
+    fidx = 0
     try:
-        for fidx in sorted(by_frame.keys()):
-            # Skip frames once every track already has enough samples.
-            needed = [d for d in by_frame[fidx] if len(samples[d[0]]) < max_samples_per_track]
+        while fidx <= last_frame:
+            dets = by_frame.get(fidx)
+            # Skip a frame once every track in it already has enough samples.
+            needed = (
+                [d for d in dets if len(samples[d[0]]) < max_samples_per_track]
+                if dets else None
+            )
             if not needed:
+                if not cap.grab():
+                    break
+                fidx += 1
                 continue
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
             ok, frame = cap.read()
+            fidx += 1
             if not ok or frame is None:
-                continue
+                break
             H, W = frame.shape[:2]
             for tid, x1, y1, x2, y2 in needed:
                 tx1, ty1, tx2, ty2 = teams_mod.torso_region(x1, y1, x2, y2)
@@ -112,13 +141,7 @@ def draw_team_video(video_path, detections, track_team, team_info, out_path):
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    by_frame = defaultdict(list)
-    for row in detections.itertuples(index=False):
-        if pd.isna(row.track_id):
-            continue
-        by_frame[int(row.frame)].append(
-            (int(row.track_id), int(row.x1), int(row.y1), int(row.x2), int(row.y2))
-        )
+    by_frame = detections_by_frame(detections)
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     writer = None
@@ -132,9 +155,13 @@ def draw_team_video(video_path, detections, track_team, team_info, out_path):
         raise RuntimeError("Could not open a VideoWriter for the team video.")
 
     team_color = {lbl: tuple(int(c) for c in info["color"]) for lbl, info in team_info.items()}
+    # Only render up to the last frame that has detections, so the team video
+    # matches the analysed range (e.g. under --max-frames) instead of re-
+    # encoding the entire source clip with no boxes.
+    last_frame = max(by_frame) if by_frame else -1
     fidx = 0
     try:
-        while True:
+        while fidx <= last_frame:
             ok, frame = cap.read()
             if not ok:
                 break

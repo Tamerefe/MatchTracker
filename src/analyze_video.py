@@ -31,6 +31,8 @@ import cv2
 
 import pitch
 import shots
+from ball_motion import BallMotion
+from camera_motion import CameraMotion
 from video_utils import read_video_metadata, VideoValidationError
 
 # Default locations (relative to the current working directory, which the
@@ -65,14 +67,16 @@ def _resolve_tracker(name: str) -> str:
 
 DEFAULT_OUTPUT_VIDEO = os.path.join("outputs", "annotated.mp4")
 DEFAULT_DETECTIONS_CSV = os.path.join("outputs", "detections.csv")
+DEFAULT_BALL_CSV = os.path.join("outputs", "ball.csv")
 
 # Confidence floor. 0.35 is a broadcast-friendly default: 0.25 lets in a lot
 # of crowd / low-quality boxes that inflate the track-ID count.
 DEFAULT_CONF = 0.35
 
-# COCO class index for "person". YOLO is a generic person detector here; it
-# does not know anything about football.
+# COCO class indices. YOLO is a generic detector here; it knows nothing about
+# football -- "sports ball" is class 32 and is tiny/often-missed on wide shots.
 PERSON_CLASS_ID = 0
+BALL_CLASS_ID = 32
 
 CSV_HEADER = [
     "frame",
@@ -84,6 +88,10 @@ CSV_HEADER = [
     "x2",
     "y2",
 ]
+
+# Ball detections go to their own CSV so the person detections schema is
+# unchanged (the ball is not a player and must not pollute per-track stats).
+BALL_CSV_HEADER = ["frame", "timestamp_seconds", "confidence", "cx", "cy", "x1", "y1", "x2", "y2"]
 
 
 def select_device(requested: str | None) -> str:
@@ -185,6 +193,72 @@ def _open_writer(output_path: str, fps: float, width: int, height: int):
     )
 
 
+def _drop_static_ball(ball_by_frame, frac=0.35, radius=18):
+    """Remove a static ball cluster (a persistent false positive).
+
+    A real ball moves; a "ball" detected at essentially the same pixel across a
+    large fraction of frames (e.g. a pitch marking, logo, or camera artifact) is
+    a false positive. If the modal position (binned to ``radius`` px) accounts
+    for more than ``frac`` of detections, every detection within ``radius`` of
+    it is dropped. Returns the filtered dict.
+    """
+    if not ball_by_frame:
+        return ball_by_frame
+    from collections import Counter
+
+    def center(v):
+        _s, x1, y1, x2, y2 = v
+        return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+    cells = Counter((center(v)[0] // radius, center(v)[1] // radius) for v in ball_by_frame.values())
+    (mcx, mcy), mcount = cells.most_common(1)[0]
+    if mcount / len(ball_by_frame) <= frac:
+        return ball_by_frame
+    hot_x, hot_y = mcx * radius + radius // 2, mcy * radius + radius // 2
+    kept = {}
+    for f, v in ball_by_frame.items():
+        cx, cy = center(v)
+        if abs(cx - hot_x) <= radius and abs(cy - hot_y) <= radius:
+            continue  # part of the static false-positive cluster
+        kept[f] = v
+    return kept
+
+
+def ball_class_id(names):
+    """Support a single-class ball model and the regular COCO detector."""
+    for index, name in names.items():
+        if name.lower().strip() in {"ball", "sports ball", "football", "soccer ball"}:
+            return index
+    raise ValueError("Selected detector has no ball class")
+
+
+def _detect_ball_pass(model, meta, ball_conf, imgsz, device, max_frames):
+    """Keep up to ten scored candidates per frame for later association."""
+    ball_by_frame = {}
+    stream = model.predict(
+        source=meta.path,
+        classes=[ball_class_id(model.names)],
+        conf=ball_conf,
+        imgsz=imgsz,
+        device=device,
+        stream=True,
+        verbose=False,
+    )
+    for frame_index, result in enumerate(stream):
+        if max_frames is not None and frame_index >= max_frames:
+            break
+        b = result.boxes
+        if b is None or len(b) == 0:
+            continue
+        xyxy = b.xyxy.cpu().numpy()
+        confs = b.conf.cpu().numpy()
+        ball_by_frame[frame_index] = [
+            (float(confs[k]), *map(int, xyxy[k]))
+            for k in confs.argsort()[::-1][:10]
+        ]
+    return ball_by_frame
+
+
 def analyze_video(
     input_path: str,
     model_path: str = DEFAULT_MODEL,
@@ -199,6 +273,12 @@ def analyze_video(
     min_box_area: int = 0,
     roi_mode: str = "none",
     roi_dilate_frac: float = 0.03,
+    detect_ball: bool = False,
+    ball_csv: str = DEFAULT_BALL_CSV,
+    ball_conf: float | None = None,
+    ball_model: str | None = None,
+    ball_motion: bool = True,
+    compensate_camera: bool = False,
 ) -> dict:
     """Run the full detect+track pipeline over ``input_path``.
 
@@ -228,6 +308,7 @@ def analyze_video(
     if min_box_height or min_box_area:
         print(f"[analyze] Min box h / area : {min_box_height}px / {min_box_area}px^2")
     print(f"[analyze] Pitch ROI       : {roi_mode}")
+    print(f"[analyze] Detect ball     : {detect_ball}")
 
     # Import ultralytics lazily so that importing this module (e.g. in tests
     # that only touch helpers) does not require the heavy dependency.
@@ -241,9 +322,27 @@ def analyze_video(
     detections_roi_filtered = 0
     frames_with_detections = 0
     cuts_detected = 0
+    balls_written = 0
     prev_hist = None
     start = time.time()
     use_roi = roi_mode == "green"
+
+    # Ball detection runs as a SEPARATE low-confidence predict pass. The ball is
+    # tiny and low-confidence; the player tracker's high thresholds would drop it
+    # entirely, and it should not be tracked as a player anyway. This fills a
+    # frame_index -> (score, x1, y1, x2, y2) map and writes ball.csv.
+    ball_by_frame = {}
+    if detect_ball:
+        ball_by_frame = _detect_ball_pass(
+            YOLO(ball_model) if ball_model else model, meta,
+            0.15 if ball_conf is None else ball_conf, imgsz, resolved_device, max_frames
+        )
+        raw_balls = len(ball_by_frame)
+        if not ball_motion:
+            ball_by_frame = _drop_static_ball({i: boxes[0] for i, boxes in ball_by_frame.items()})
+        dropped = raw_balls - len(ball_by_frame)
+        note = f" ({dropped} dropped as a static false positive)" if dropped else ""
+        print(f"[analyze] Ball pass        : {raw_balls} raw candidate frame(s){note}")
 
     with ExitStack() as stack:
         csv_dir = os.path.dirname(detections_csv)
@@ -252,6 +351,23 @@ def analyze_video(
         csv_file = stack.enter_context(open(detections_csv, "w", newline=""))
         writer_csv = csv.writer(csv_file)
         writer_csv.writerow(CSV_HEADER)
+
+        tracker_ball = None
+        if detect_ball and ball_motion:
+            camera_motion = CameraMotion() if compensate_camera else None
+            tracker_ball = BallMotion(meta.width, meta.height, 0.15 if ball_conf is None else ball_conf)
+            prediction_path = os.path.splitext(ball_csv)[0] + "_predictions.csv"
+            os.makedirs(os.path.dirname(prediction_path) or ".", exist_ok=True)
+            prediction_writer = csv.writer(stack.enter_context(open(prediction_path, "w", newline="")))
+            prediction_writer.writerow(["frame","timestamp_seconds","cx","cy"])
+        ball_writer = None
+        if detect_ball:
+            ball_dir = os.path.dirname(ball_csv)
+            if ball_dir:
+                os.makedirs(ball_dir, exist_ok=True)
+            ball_file = stack.enter_context(open(ball_csv, "w", newline=""))
+            ball_writer = csv.writer(ball_file)
+            ball_writer.writerow(BALL_CSV_HEADER)
 
         video_writer, fourcc_used = _open_writer(
             output_video, meta.fps, meta.width, meta.height
@@ -291,9 +407,18 @@ def analyze_video(
 
                 # Shot-cut diagnostic: flag abrupt scene changes (not pans).
                 cur_hist = shots.frame_hsv_hist(frame)
-                if shots.is_cut(prev_hist, cur_hist):
+                cut = shots.is_cut(prev_hist, cur_hist)
+                if cut:
                     cuts_detected += 1
                 prev_hist = cur_hist
+
+                players = []
+                if tracker_ball is not None:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    transform = None
+                    if camera_motion is not None:
+                        people = result.boxes.xyxy.cpu().numpy() if result.boxes is not None else []
+                        transform = camera_motion.step(frame, people, cut)
 
                 # Pitch ROI: build a per-frame field mask so we can drop
                 # detections off the grass (crowd / touchline staff).
@@ -333,6 +458,7 @@ def analyze_video(
                         ):
                             detections_roi_filtered += 1
                             continue
+                        players.append((xi1,yi1,xi2,yi2))
                         frame_had_detection = True
                         track_id = "" if tid is None else int(tid)
                         label = f"ID {track_id}" if track_id != "" else "no-id"
@@ -350,6 +476,40 @@ def analyze_video(
                             ]
                         )
                         detections_written += 1
+
+                # Ball (from the separate pass): keep only if on the pitch. A
+                # real ball is on the grass; a detection off the pitch (e.g. a
+                # fixed false positive on the ad boards) is rejected by the ROI.
+                if tracker_ball is not None:
+                    candidates = ball_by_frame.get(frame_index, [])
+                    if use_roi:
+                        candidates = [b for b in candidates if pitch.feet_on_pitch(pitch_mask, *b[1:])]
+                    ball, predicted = tracker_ball.step(timestamp, candidates, cut,
+                                                        camera=transform, players=players, frame=gray)
+                    if predicted is not None:
+                        px, py = predicted
+                        prediction_writer.writerow([frame_index, round(timestamp, 4), px, py])
+                        cv2.circle(frame, predicted, 10, (255, 220, 0), 1)
+                        cv2.putText(frame, "predicted", (px, py-12),
+                                    cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 220, 0), 1)
+                else:
+                    ball = ball_by_frame.get(frame_index)
+                if ball is not None:
+                    bscore, bx1, by1, bx2, by2 = ball
+                    bcx, bcy = (bx1 + bx2) // 2, (by1 + by2) // 2
+                    on_pitch = (not use_roi) or pitch.feet_on_pitch(
+                        pitch_mask, bx1, by1, bx2, by2
+                    )
+                    if on_pitch:
+                        cv2.circle(frame, (bcx, bcy), max(6, bx2 - bx1), (0, 165, 255), 2)
+                        cv2.putText(frame, "ball", (bx1, max(0, by1 - 4)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2, cv2.LINE_AA)
+                        if ball_writer is not None:
+                            ball_writer.writerow(
+                                [frame_index, round(float(timestamp), 4), round(float(bscore), 4),
+                                 bcx, bcy, bx1, by1, bx2, by2]
+                            )
+                            balls_written += 1
 
                 if frame_had_detection:
                     frames_with_detections += 1
@@ -376,12 +536,15 @@ def analyze_video(
 
     summary = {
         "input": meta.path,
+        "width": meta.width,
+        "height": meta.height,
         "frames_processed": frames_processed,
         "frames_with_detections": frames_with_detections,
         "detections_written": detections_written,
         "detections_filtered": detections_filtered,
         "detections_roi_filtered": detections_roi_filtered,
         "cuts_detected": cuts_detected,
+        "balls_written": balls_written,
         "elapsed_seconds": round(elapsed, 2),
         "effective_fps": round(eff_fps, 2),
         "device": resolved_device,
@@ -399,6 +562,9 @@ def analyze_video(
     if use_roi:
         print(f"  Detections off-pitch    : {detections_roi_filtered} (removed by ROI)")
     print(f"  Hard camera cuts        : {cuts_detected} (IDs cannot persist across these)")
+    if detect_ball:
+        pct = (100 * balls_written / frames_processed) if frames_processed else 0.0
+        print(f"  Ball detected in frames : {balls_written} ({pct:.0f}% of frames)")
     print(f"  Elapsed                 : {elapsed:.2f}s")
     print(f"  Effective FPS           : {eff_fps:.2f}")
     print(f"  Annotated video         : {summary['output_video']}")
@@ -462,6 +628,23 @@ def _parse_args(argv=None) -> argparse.Namespace:
         "of frame height (keeps sideline players). Default 0.03.",
     )
     parser.add_argument(
+        "--detect-ball",
+        action="store_true",
+        help="Also detect the ball (COCO class 32) -> outputs/ball.csv. Tiny/often "
+        "missed on wide shots; experimental.",
+    )
+    parser.add_argument("--compensate-camera", action="store_true", help="Experimental pan and zoom correction.")
+    parser.add_argument("--no-ball-motion", action="store_true", help="Use legacy frame-wise selection.")
+    parser.add_argument("--ball-model", help="Separate detector weights for --detect-ball.")
+    parser.add_argument("--ball-csv", default=DEFAULT_BALL_CSV, help="Ball detections CSV output path.")
+    parser.add_argument(
+        "--ball-conf",
+        type=float,
+        default=None,
+        help="Separate (lower) confidence for the ball, e.g. 0.15. The ball is "
+        "rarely caught at the person threshold on wide shots. Persons still use --conf.",
+    )
+    parser.add_argument(
         "--device",
         default=None,
         help="Compute device: 'cpu', a CUDA index like '0', or omit for auto-detect.",
@@ -492,6 +675,12 @@ def main(argv=None) -> int:
             min_box_area=args.min_box_area,
             roi_mode=args.roi_mode,
             roi_dilate_frac=args.roi_dilate_frac,
+            detect_ball=args.detect_ball,
+            ball_csv=args.ball_csv,
+            ball_conf=args.ball_conf,
+            ball_model=args.ball_model,
+            ball_motion=not args.no_ball_motion,
+            compensate_camera=args.compensate_camera,
         )
     except VideoValidationError as exc:
         print(f"[analyze] Invalid input: {exc}")
